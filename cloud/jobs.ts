@@ -3,7 +3,7 @@
 import { JOBS } from "../server/src/jobs/definitions";
 import { ensureJobRows } from "../server/src/jobs/rows";
 import { callAction, withCloudJobs } from "../server/src/jobs/runtime";
-import { isDue, row, runOne, type JobRow } from "../server/src/jobs/scheduler";
+import { isDue, row, runOne, KEEP_RUNS_PER_JOB, type JobRow } from "../server/src/jobs/scheduler";
 import { markJobsProcess } from "../server/src/core/telegram";
 
 // At bundle time bun:sqlite resolves to ./sqlite. The original type is
@@ -13,8 +13,6 @@ type Database = BunDatabase | import("./sqlite").Database;
 const initialized = new WeakMap<Database, { key: string; ready: Promise<void> }>();
 const running = new WeakSet<Database>();
 
-// Only this DO writes the history. Load all keys in one scan on cold start.
-// The table holds at most 500 completed runs per job, plus interrupted runs.
 // Keep explicit IDs on migration, so the latest row always determines the next
 // ID. SQLite can omit both the sqlite_sequence write and the secondary index.
 export function prepareRunLog(db: Database) {
@@ -28,31 +26,46 @@ export function prepareRunLog(db: Database) {
     db.exec("INSERT INTO job_runs SELECT * FROM cloud_previous_runs ORDER BY id");
   })();
 }
-const history = new WeakMap<Database, Map<string, number[]>>();
-function pruneRuns(sqlite: Database, key: string, id: number, limit: number) {
-  let jobs = history.get(sqlite);
-  if (!jobs) {
-    jobs = new Map();
-    const rows = sqlite.query("SELECT id, job_key FROM job_runs ORDER BY id").all() as {
+// A queue of IDs per job survives DO eviction. The queue is updated with
+// the existing job start write, so a cold start no longer requires reading
+// up to 33 * 500 rows. Older databases are indexed once, on the first tick
+// after the job catalog and any imported history have been initialized.
+const needsIndex = new WeakSet<Database>();
+function indexHistory(db: Database) {
+  (db as BunDatabase).transaction(() => {
+    db.exec("ALTER TABLE jobs ADD COLUMN cloud_run_ids TEXT NOT NULL DEFAULT '[]'");
+    const groups = new Map<string, number[]>();
+    const rows = db.query("SELECT id, job_key FROM job_runs ORDER BY id").all() as {
       id: number;
       job_key: string;
     }[];
-    for (const row of rows) {
-      const ids = jobs.get(row.job_key) ?? [];
-      ids.push(row.id);
-      jobs.set(row.job_key, ids);
+    for (const { id, job_key } of rows) {
+      const ids = groups.get(job_key) ?? [];
+      ids.push(id);
+      groups.set(job_key, ids);
     }
-    history.set(sqlite, jobs);
-  } else {
-    const ids = jobs.get(key) ?? [];
+    for (const [key, ids] of groups) {
+      for (const id of ids.slice(0, -KEEP_RUNS_PER_JOB)) {
+        db.query("DELETE FROM job_runs WHERE id = ? AND job_key = ?").run(id, key);
+      }
+      db.query("UPDATE jobs SET cloud_run_ids = ? WHERE key = ?").run(JSON.stringify(ids.slice(-KEEP_RUNS_PER_JOB)), key);
+    }
+  })();
+  needsIndex.delete(db);
+}
+
+function startAndPrune(db: Database, key: string, started: number): number {
+  return (db as BunDatabase).transaction(() => {
+    const state = db.query("SELECT cloud_run_ids FROM jobs WHERE key = ?").get(key) as { cloud_run_ids: string };
+    const ids: number[] = JSON.parse(state.cloud_run_ids);
+    const { id } = db.query("INSERT INTO job_runs (job_key, started_at) VALUES (?, ?) RETURNING id").get(key, started) as { id: number };
     ids.push(id);
-    jobs.set(key, ids);
-  }
-  const ids = jobs.get(key)!;
-  while (ids.length > limit) {
-    sqlite.query("DELETE FROM job_runs WHERE id = ? AND job_key = ?").run(ids[0], key);
-    ids.shift();
-  }
+    if (ids.length > KEEP_RUNS_PER_JOB) {
+      db.query("DELETE FROM job_runs WHERE id = ? AND job_key = ?").run(ids.shift()!, key);
+    }
+    db.query("UPDATE jobs SET run_requested = 0, last_started_at = ?, cloud_run_ids = ? WHERE key = ?").run(started, JSON.stringify(ids), key);
+    return id;
+  })();
 }
 
 export async function ensureCloudJobs(sqlite: Database, jobsApiKey: string): Promise<void> {
@@ -66,12 +79,16 @@ export async function ensureCloudJobs(sqlite: Database, jobsApiKey: string): Pro
     if (!me.ok || (!me.isOwner && !need.every((scope) => me.scopes.includes(scope)))) {
       throw new Error("jobs: invalid key or missing scopes");
     }
-    prepareRunLog(sqlite);
-    sqlite
-      .query(
-        "UPDATE job_runs SET status = 'error', summary = '进程中断', finished_at = ? WHERE status = 'running'",
-      )
-      .run(Date.now());
+    const columns = sqlite.query("PRAGMA table_info(jobs)").all() as { name: string }[];
+    const indexed = columns.some((c) => c.name === "cloud_run_ids");
+    if (!indexed) {
+      prepareRunLog(sqlite);
+      needsIndex.add(sqlite);
+    }
+    // After migration only the newest row can be interrupted. The alarm
+    // never starts a second job until the first one's completion is durable.
+    const interrupted = "UPDATE job_runs SET status = 'error', summary = '进程中断', finished_at = ? WHERE status = 'running'";
+    sqlite.query(indexed ? interrupted + " AND id = (SELECT max(id) FROM job_runs)" : interrupted).run(Date.now());
     ensureJobRows();
     markJobsProcess();
   });
@@ -95,6 +112,7 @@ export async function tickCloudJobs(sqlite: Database, jobsApiKey: string, maxJob
       const rows = sqlite
         .query("SELECT key, enabled, interval_sec, run_requested, last_started_at, consecutive_failures FROM jobs")
         .all() as JobRow[];
+      if (needsIndex.has(sqlite)) indexHistory(sqlite);
       const byKey = new Map(rows.map((r) => [r.key, r]));
       const at = new Date();
       // Prioritize manual triggers, then the oldest start time so frequent
@@ -113,16 +131,12 @@ export async function tickCloudJobs(sqlite: Database, jobsApiKey: string, maxJob
         // A foreground request can change the schedule during an await.
         const current = result.ran ? row(job.key) : r;
         if (!current || !isDue(job, current, at)) continue;
-        if ((await runOne(job, current, (key, id, limit) => pruneRuns(sqlite, key, id, limit))) === "error")
+        if ((await runOne(job, current, (key, started) => startAndPrune(sqlite, key, started))) === "error")
           result.failed++;
         result.ran++;
       }
       return result;
     });
-  } catch (error) {
-    // A failed SQL statement may leave a newly inserted run out of cache.
-    history.delete(sqlite);
-    throw error;
   } finally {
     running.delete(sqlite);
   }

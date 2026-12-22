@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { Miniflare, convertV4MiniflareOptions, Log, LogLevel } from "miniflare";
 const json = (name) => JSON.parse(readFileSync(name));
 const bindings = {
+  START: process.env.START || "",
   PREFILL: process.env.PREFILL || "0",
   ...json("wrangler.json").vars,
   ...json("dist/stage-secrets.json"),
@@ -20,6 +21,7 @@ globalThis.Date=class extends NativeDate{
 export class Shop extends Base{
  constructor(ctx,env){
   super(ctx,env)
+  if(env.START)now=Date.parse(env.START)
   this.state=ctx
   const sql=ctx.storage.sql
   const exec=sql.exec.bind(sql)

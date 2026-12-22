@@ -30,12 +30,16 @@ def main():
     parser.add_argument('--owner', action='store_true', help='Also verify the isolated fixture owner and payment methods')
     args = parser.parse_args()
     base = args.base.rstrip('/')
-    require(base in ('http://127.0.0.1:8796','https://qzhan-spinor-stage.spinor-46e.workers.dev'), 'Unknown stage')
+    pages=base=='https://qzhan-spinor.pages.dev'
+    live=pages or base=='https://qzhan-spinor.spinor-46e.workers.dev'
+    root=DIST/'live' if live else DIST
+    require(live or base in ('http://127.0.0.1:8796','https://qzhan-spinor-stage.spinor-46e.workers.dev'), 'Unknown stage')
     url = urlsplit(base)
     require(url.path == '' and url.hostname and not (url.username or url.password or url.fragment or url.query)
             and (url.scheme == 'https' or (url.scheme == 'http' and url.hostname in ('localhost', '127.0.0.1', '::1'))),
             'Expected staging HTTPS origin or loopback URL')
-    token = json.loads((DIST / 'stage-secrets.json').read_text())['STAGE_TOKEN']
+    token = json.loads((root / 'stage-secrets.json').read_text())['STAGE_TOKEN']
+    if pages: token=json.loads((root/'pages.json').read_text())['PREVIEW_KEY']
     require(isinstance(token, str) and token and token.strip() == token, 'Missing staging token')
     opener = build_opener(NoRedirect())
     counter = 0
@@ -45,7 +49,7 @@ def main():
         require(path.startswith('/') and not path.startswith('//'), 'Invalid staging path')
         headers = {'User-Agent': 'QzhanStageCheck/1.0', 'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache'}
         if protected:
-            headers['X-Qzhan-Staging'] = token
+            headers['X-Qzhan-Preview' if pages else 'X-Qzhan-Staging'] = token
         if data is not None:
             headers['Content-Type'] = 'application/json'
         req = Request(base + path, data, headers)
@@ -107,7 +111,7 @@ def main():
         require(info[key + 'QrUrl'] == path, 'Wrong payment QR path')
         image(path)
     if args.owner:
-        key = (DIST / 'fixture/data/secrets/owner-key.txt').read_text().strip()
+        key = (root / 'fixture/data/secrets/owner-key.txt').read_text().strip()
         require(key and rpc('adminLogin', apiKey=key)['isOwner'] is True, 'Invalid fixture owner')
         methods = rpc('adminListPaymentMethods', apiKey=key)['methods']
         require({m['methodKey'] for m in methods if m['isActive'] == 1} == {'wechat', 'alipay'},

@@ -18,7 +18,7 @@ import time
 from urllib.request import build_opener, ProxyHandler
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "cloud/dist"
+OUT = ROOT / ("cloud/dist/live" if os.getenv("QZHAN_SEED")=="live" else "cloud/dist")
 FIXTURE = OUT / "fixture"
 DATA = FIXTURE / "data"
 RELEASE = ROOT / "dist"

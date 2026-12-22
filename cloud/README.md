@@ -1,45 +1,51 @@
-# Q站单店版 Cloudflare 预发布
+# Q站单店版 Cloudflare 部署
 
-此目录仅用于独立的测试店。不要把正式域名、生产密钥或真实回调指向这个 Worker。访问令牌适用于整个站点，包括静态资源。测试店用 Cloudflare 官方测试 Turnstile 和虚构订单。测试商品在下单后会下架，历史订单保留。正式发布必须使用独立实例和生产验证配置。
+GitHub 保存源码，运行时只依赖 Cloudflare。阿里云子域名通过 CNAME 接入 Pages，Pages 使用服务绑定把请求交给 Worker，再由 SQLite Durable Object 处理业务、分块文件及定时任务。本机可以关机。不要将域名直接指向 workers.dev。两套环境拥有不同的访问凭证、店主、数据库及备份密钥。
 
-## 运行方式
+| 环境 | 入口 | 保护措施 |
+|---|---|---|
+| 隔离测试 | qzhan-spinor-stage | 预发布访问令牌，真人验证页单独限时开放 |
+| 正式店铺 | qzhan-spinor | 仅通过 Pages 服务绑定和网关凭证开放业务请求 |
+| Pages | qzhan-spinor.pages.dev | 预览密钥限制访问，ai.spinor4d.com 是唯一接受的公开域名 |
 
-GitHub 保存源码。Worker 提供静态资源、访问检查和转发。一个 SQLite Durable Object 持有单店的业务数据和分块上传文件，alarm 负责定时任务。运行时不需要本机、隧道或 Bun 服务。默认只接受手动触发一次闹钟，未开启持续调度。仅在评估账户配额后配置 ALARMS=1，首次授权访问后开始循环。
+Pages 拦截双下划线管理路径，移除外部传入的访问凭证。Worker 校验入口并重写客户端 IP。浏览器不持有内部转发令牌。仅公开根路径和 API 所需的业务数据，原店主密钥、测试订单和模拟商品不进入正式店。
 
-构建时 build.mjs 替换原服务器的 Bun 启动和监听部分，保留原始 HTTP 路径和动作表。disk.mjs 适配基于文件的 SQLite 操作。入口源码中的定位标记变化会令构建失败，升级时需要审核。首次建库用原版程序在本机独立目录初始化，随后一次性导入SHA-256 摘要匹配的种子。后续部署不会自动迁移已有店铺。正式数据库升级需要单独的迁移和恢复测试。
+## 构建和验收
 
-## 复现检查
+使用 Node 24、npm、Python 3.10+ 和 Bun 1.4.4。先在根目录安装依赖并构建原版 server 与 web。在本机独立发行目录 dist 下，server 链接到 ../server，public 链接到 ../web/dist，start.ts 取自 docker/start.ts，监听地址限定为 127.0.0.1。dist/data 是现有本机店铺，仅提取公开设置、启用的微信联系方式、微信和支付宝收款方式及三张图片。
 
-在仓库根目录以 Bun 1.4.4 安装依赖并构建 web 和 server。准备原版单店版的本机独立发行目录 dist，其中 server 指向 ../server，public 指向 ../web/dist，start.ts 来自 docker/start.ts，监听地址限定为 127.0.0.1。dist/data 是本机店铺，只读提取公开设置、微信联系方式和三张图片。运行测试还需 Node 24、npm 和 Python 3.10 以上。
-
-以下命令在 cloud 目录执行。首次运行 seed.py，会创建独立测试密钥与临时空店。重复运行会拒绝覆盖。已有测试环境保留 dist 和 .dev.vars，跳过 seed.py。禁止提交或共享这些文件。
+在 cloud 目录首次运行 npm ci、python3 seed.py、python3 prepare.py 和 node vault-key.mjs。seed.py 在独立目录用原版程序生成空店、密钥和初始化库，拒绝覆盖。正式环境单独执行 python3 live-config.py。dist、.dev.vars、.wrangler 只供本机使用，禁止发布。保持一份独立的安全密钥备份，丢失密钥将无法解密卡密或恢复加密备份。
 
 ```sh
-npm ci
-python3 seed.py
-python3 prepare.py
 npm test
-npx wrangler dev --local --port 8796
-```
-
-另开终端，在 cloud 目录验证。仅新数据库需要 __seed。
-
-```sh
-base=http://127.0.0.1:8796
-python3 probe.py "$base" __seed healthz __alarm
-python3 probe.py "$base" __alarm_status
-python3 smoke.py "$base" --owner
+node vault-test.mjs
 bun read-test.ts
-bun order-test.ts "$base"
-node quota-test.mjs 2
+bun test --cwd ../server src/jobs tests/wechat-qr.test.ts tests/gateway-confirm.test.ts tests/fake-notify-guards.test.ts tests/payment-gateways.test.ts tests/payment-integrity.test.ts --timeout 120000
 PREFILL=1 node quota-test.mjs 2
 ```
 
-预发布通过 npx wrangler deploy --secrets-file dist/stage-secrets.json 部署。脚本限定为回环地址和该测试 Worker。不要对其他环境运行 order-test.ts，它会设置测试验证密钥、创建商品并模拟店主确认收款。线上验收复用 probe.py、smoke.py 和 order-test.ts。真实密钥、访问令牌和备份文件都不进入仓库。
+build.mjs 适配原版 Bun 启动、监听和定时器，保留业务处理及动作表。disk.mjs 适配 SQLite 文件读写。定位标记发生变化会中止构建。新版本不自动执行后续业务迁移，升级前要对照原版 DDL 独立验收。
 
-## 验收边界
+## 部署和检查
 
-- quota-test 使用隔离 workerd，推进模拟时钟，每 15 秒调用一次 alarm，统计 SQLite 游标计数。PREFILL 在每个启用的任务下预置 500 条记录，模拟滚动清理。真实闹钟还会在有积压时提前触发。测试不计入平台内部开销、其他项目或真实流量。
-- 保留每项任务最近 500 条记录。首次启动时将原 job_runs 留存为 cloud_previous_runs，沿用已有 ID，改用整数主键并在冷启动时一次读入记录 ID。风控仍按原频率检查，日峰值仅在增长时更新。
-- 自动备份与旧 SQLite 文件导入对小库验证，SQLite 文件最大 8 MiB。临时文件使用内存，备份空间检查按 16 MiB 预算执行。大额订单量、大文件、整库在线升级及生产恢复尚无等价保证。文件归档未保留原修改时间。
-- staging 的 Turnstile 只验证接入流程。正式防刷、支付网关与外部回调、邮件、Telegram、上游供货、真实异地存储和长时间配额验证仍需逐项验收。禁止通过关闭安全检查来放行。
+预发布使用 npx wrangler deploy --secrets-file dist/stage-secrets.json。仅首次空库执行 python3 probe.py 预发布地址 __seed。可通过 __soak 启动十分钟调度，再用 __soak_status 检查。order-test.ts 会写入虚构订单和测试人机验证配置，仅供临时测试店使用，已绑定正式组件的远端会拒绝运行。bind-widget.py 从本机受保护的 dist/widget.json 读取正式组件密钥。正式站使用 --live，测试站不加参数。
+
+正式版在 npm run build 和 python3 live-config.py 之后执行以下命令。首次部署需要通过 probe.py 对正式 Worker 地址单独执行一次 __seed，绑定正式组件之后再验收。已有正式店只更新代码，严禁重置密钥。
+
+```sh
+npx wrangler deploy --config dist/live/wrangler.json --secrets-file dist/live/stage-secrets.json
+python3 smoke.py https://qzhan-spinor.spinor-46e.workers.dev --owner
+node vault-test.mjs --live
+python3 smoke.py https://qzhan-spinor.pages.dev --owner
+python3 public-test.py
+```
+
+gateway 是独立 Pages 项目。仅部署 gateway/site，绑定同账号的正式 Worker，Pages 密钥 GATEWAY_KEY 与正式 Worker 对应，PREVIEW_KEY 仅供预览。不要复用店主凭证。阿里云解析主机记录 ai，CNAME 值 qzhan-spinor.pages.dev。public-test.py 只在证书生效后使用。
+
+## 运行和恢复边界
+
+- 正式版 ALARMS=1，首次授权访问后持续运行，闹钟每次最多串行执行四项任务，积压时提前唤醒。首次建立历史 ID 队列，之后每项最近 500 条，冷启动仅检查最新记录。原 job_runs 留存为 cloud_previous_runs。风控保持检查频率，仅在日峰值上升时写入。
+- 每天向单独的 Vault 对象写入包含文件的加密快照，保留最近七份。该对象仍在同一 Cloudflare 账户。私钥留在本机，备份时不需要本机在线。vault-test.mjs --live 读取最新密文，校验解密、外键、数据库完整性和收款图片。原 S3 备份路径保留，未接入真实 S3。backup-test.mjs 使用独立空库验证传统 SQLite 快照及文件归档的恢复和失败回滚。禁止直接执行不可信数据库里的 DDL。
+- 单个便携 SQLite 文件和归档目前各有 16 MiB 限制，另受解码预算、内存和 CPU 限制。合并的 Vault 快照也有 16 MiB 上限。归档未保留原始修改时间。超过上限需调整备份策略，不能把旧快照当作成功的新备份。
+- 真实收款使用个人二维码，先核实到账再人工确认。没有开通的邮件、供应商、Telegram、支付网关仅在隔离环境测试。无真实资金交易或外部消息。
+- quota-test.mjs 使用模拟时钟，每 15 秒调用一次 alarm，统计 SQL 游标。START 可设置起始时间，PREFILL=1 为启用任务预填 500 条历史。2026-12-22 按六段各四小时模拟，空店 12,564 次任务，691,890 行读取、79,850 行写入，0 失败。未计平台内部操作、实际客流、每日归档和同账户其他项目。免费额度会随平台和业务负载变化。

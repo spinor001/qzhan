@@ -4,7 +4,7 @@ import { weeklyDue } from "./schedule";
 import { notify } from "./notify";
 import { now, sqlite } from "./runtime";
 
-const KEEP_RUNS_PER_JOB = 500;
+export const KEEP_RUNS_PER_JOB = 500;
 
 export type JobRow = {
   key: string;
@@ -33,12 +33,18 @@ function pruneRuns(key: string): void {
     .run(key, key, KEEP_RUNS_PER_JOB);
 }
 
-export async function runOne(job: JobDef, r: JobRow, prune: (key: string, id: number, limit: number) => void = pruneRuns): Promise<string> {
-  const started = now();
-  sqlite.query("UPDATE jobs SET run_requested = 0, last_started_at = ? WHERE key = ?").run(started, job.key);
-  const runId = Number(
-    (sqlite.query("INSERT INTO job_runs (job_key, started_at) VALUES (?, ?) RETURNING id").get(job.key, started) as { id: number }).id,
+function startLocalRun(key: string, started: number): number {
+  sqlite.query("UPDATE jobs SET run_requested = 0, last_started_at = ? WHERE key = ?").run(started, key);
+  return Number(
+    (sqlite.query("INSERT INTO job_runs (job_key, started_at) VALUES (?, ?) RETURNING id").get(key, started) as { id: number }).id,
   );
+}
+
+// A DO persists the retained IDs while starting a run. The Bun runner
+// continues to prune after completion using its original SQL.
+export async function runOne(job: JobDef, r: JobRow, startAndPrune?: (key: string, started: number) => number): Promise<string> {
+  const started = now();
+  const runId = (startAndPrune ?? startLocalRun)(job.key, started);
   let status = "error";
   let summary = "";
   let detail: unknown = {};
@@ -63,7 +69,7 @@ export async function runOne(job: JobDef, r: JobRow, prune: (key: string, id: nu
   sqlite
     .query("UPDATE jobs SET last_finished_at = ?, last_status = ?, last_summary = ?, consecutive_failures = ?, updated_at = ? WHERE key = ?")
     .run(finished, status, summary.slice(0, 500), failures, finished, job.key);
-  prune(job.key, runId, KEEP_RUNS_PER_JOB);
+  if (!startAndPrune) pruneRuns(job.key);
   console.log(`[jobs] ${job.key} ${status} (${finished - started} ms): ${summary}`);
   if (failures >= 3) {
     await notify(`job-failing-${job.key}`, `定时任务「${job.title}」已连续失败 ${failures} 次，最近一次：${summary}`).catch(() => {});
