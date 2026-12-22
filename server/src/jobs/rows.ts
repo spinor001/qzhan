@@ -14,7 +14,7 @@ export function ensureJobRows(): void {
   const ins = sqlite.query(
     "INSERT OR IGNORE INTO jobs (key, title, enabled, interval_sec, schedule, last_started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
   );
-  const setTitle = sqlite.query("UPDATE jobs SET title = ?, schedule = ? WHERE key = ?");
+  const setTitle = sqlite.query("UPDATE jobs SET title = ?1, schedule = ?2 WHERE key = ?3 AND (title != ?1 OR schedule != ?2)");
   for (const j of JOBS) {
     const interval = j.schedule.kind === "interval" ? j.schedule.seconds : 0;
     const sched = JSON.stringify(j.schedule);

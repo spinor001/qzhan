@@ -93,10 +93,10 @@ const accountTag = (account: string) => createHash("sha256").update(`acct:${acco
 export function deviceKey(env: Record<string, string | undefined> = process.env): Buffer {
   const raw = (env.SA_ENCRYPTION_KEY ?? "").trim();
   const enc = /^[0-9a-fA-F]{64}$/.test(raw) ? Buffer.from(raw, "hex") : Buffer.from(raw, "base64");
-  const base = enc.length === 32 ? enc : env.SA_PEPPER_SECRET ? Buffer.from(env.SA_PEPPER_SECRET, "utf8") : PROCESS_KEY;
+  const base = enc.length === 32 ? enc : env.SA_PEPPER_SECRET ? Buffer.from(env.SA_PEPPER_SECRET, "utf8") : (processKey ??= randomBytes(32));
   return createHmac("sha256", base).update("login-device-v1").digest();
 }
-const PROCESS_KEY = randomBytes(32);
+let processKey: Buffer | undefined;
 const sign = (key: Buffer, body: string) => createHmac("sha256", key).update(body).digest("base64url");
 /** a new token for this account: tag.issued.random.mac */
 export function makeDeviceToken(key: Buffer, account: string, t = Date.now()): string {

@@ -436,7 +436,7 @@ export function actionThreshold(ctx: Ctx, r: RuleRow): number {
   return r.action_threshold;
 }
 function noteStat(ctx: Ctx, key: string, value: number): void {
-  sq(ctx).query("INSERT INTO breaker_rule_stats (rule_key, day, max_value) VALUES (?, ?, ?) ON CONFLICT(rule_key, day) DO UPDATE SET max_value = MAX(max_value, excluded.max_value)").run(key, dayOf(now()), value);
+  sq(ctx).query("INSERT INTO breaker_rule_stats (rule_key, day, max_value) VALUES (?, ?, ?) ON CONFLICT(rule_key, day) DO UPDATE SET max_value = excluded.max_value WHERE excluded.max_value > max_value").run(key, dayOf(now()), value);
 }
 
 // ---- evaluation ----------------------------------------------------------------------------------

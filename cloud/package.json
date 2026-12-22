@@ -1,0 +1,20 @@
+{
+  "name": "qzhan-cloud",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261210.1",
+    "wrangler": "4.175.0"
+  },
+  "dependencies": {
+    "@phi-ag/argon2": "0.6.5",
+    "bcryptjs": "3.0.3",
+    "sql.js": "1.17.0"
+  },
+  "scripts": {
+    "test:password": "node password-test.mjs",
+    "build": "node build.mjs",
+    "test": "node build.mjs && node sqlite-test.ts && node password-test.mjs && node fs-test.mjs && node portable-test.mjs && node integration-test.mjs && node backup-test.mjs"
+  }
+}

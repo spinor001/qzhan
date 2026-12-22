@@ -510,7 +510,12 @@ export const JOBS: JobDef[] = [
     schedule: { kind: "interval", seconds: 24 * 60 * MIN },
     startEnabled: true,
     async run() {
-      const r = await runOffsiteBackup((path) => vacuumInto(sqlite, path), { workDir: backupWorkDir(sqlite.filename), dbBytes: databaseBytes(sqlite) });
+      // A cloud database has no local file. Skip SQLite page pragmas
+      // entirely when the backup is disabled.
+      const r = await runOffsiteBackup((path) => vacuumInto(sqlite, path), {
+        workDir: backupWorkDir(sqlite.filename ?? "/tmp/app.db"),
+        dbBytes: process.env.BACKUP_PUBLIC_KEY && process.env.BACKUP_S3_BUCKET ? databaseBytes(sqlite) : undefined,
+      });
       if (r.status === "error") await notify("offsite-backup-failed", r.summary, 6 * 3600 * 1000);
       return r;
     },
@@ -522,7 +527,7 @@ export const JOBS: JobDef[] = [
     schedule: { kind: "weekly", dow: 0, hour: 4, minute: 30, tz: "Asia/Singapore" },
     startEnabled: true,
     async run() {
-      const r = await runFilesBackup({ workDir: backupWorkDir(sqlite.filename) });
+      const r = await runFilesBackup({ workDir: backupWorkDir(sqlite.filename ?? "/tmp/app.db") });
       if (r.status === "error") await notify("offsite-files-backup-failed", r.summary, 24 * 3600 * 1000);
       return { status: r.status, summary: r.summary };
     },

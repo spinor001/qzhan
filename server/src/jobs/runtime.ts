@@ -4,6 +4,7 @@
 // The jobs process opens the SAME SQLite file as the web server (WAL mode
 // allows one writer + many readers across processes). It never applies
 // migrations itself; it waits until the server has created the job tables.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { JOB_ACTIONS } from "./action_table";
@@ -20,18 +21,49 @@ import { dirname } from "node:path";
 import { configureSiteGate } from "../core/site_gate";
 
 export const DB_PATH = process.env.SA_DB_PATH ?? "/data/starry-ai-v2/app.db";
-// 地基 A (2026-10-25): the jobs process sees the same MAINTENANCE / BREAKER files as the server
-// (unpaid-order timeout clocks stand still while the site is closed).
-configureSiteGate({ dir: dirname(DB_PATH) });
-export const JOBS_API_KEY = process.env.JOBS_API_KEY ?? "";
+// Bun has one jobs process. In a Worker each alarm must use its own DO's
+// database, including across awaits and when several DOs share one isolate.
+declare const QZHAN_CLOUD: boolean;
+const cloud = typeof QZHAN_CLOUD !== "undefined" && QZHAN_CLOUD;
+type JobRuntime = { sqlite: Database; ctx: Ctx; key: string };
+const alarms = new AsyncLocalStorage<JobRuntime>();
 
-export const sqlite = new Database(DB_PATH, { readwrite: true, create: false });
-sqlite.exec("PRAGMA journal_mode=WAL;");
-sqlite.exec("PRAGMA busy_timeout=5000;");
+function makeRuntime(client: Database, key: string): JobRuntime {
+  const db = drizzle(client);
+  return { sqlite: client, key, ctx: { db: (() => db) as Ctx["db"], invalidateQueries: () => {} } };
+}
 
-const db = drizzle(sqlite);
-// One untyped Drizzle handle; each caller picks its schema type via ctx.db<typeof schema>().
-export const ctx: Ctx = { db: (() => db) as Ctx["db"], invalidateQueries: () => {} };
+function openLocal(): JobRuntime {
+  configureSiteGate({ dir: dirname(DB_PATH) });
+  const client = new Database(DB_PATH, { readwrite: true, create: false });
+  client.exec("PRAGMA journal_mode=WAL;");
+  client.exec("PRAGMA busy_timeout=5000;");
+  return makeRuntime(client, process.env.JOBS_API_KEY ?? "");
+}
+
+const local = cloud ? undefined : openLocal();
+function active(): JobRuntime {
+  const current = local ?? alarms.getStore();
+  if (!current) throw new Error("jobs: no alarm context");
+  return current;
+}
+
+export function withCloudJobs<T>(client: Database, key: string, fn: () => T): T {
+  if (!cloud) throw new Error("jobs: cloud runtime not enabled");
+  return alarms.run(makeRuntime(client, key), fn);
+}
+
+// Existing jobs read these two bindings directly. The Bun path retains the
+// actual database object. Cloud statements bind methods to the real client.
+export const sqlite: Database = local?.sqlite ?? new Proxy({} as Database, {
+  get(_, prop) {
+    const client = active().sqlite;
+    const value = Reflect.get(client, prop);
+    return typeof value === "function" ? value.bind(client) : value;
+  },
+});
+export const ctx: Ctx = local?.ctx ?? { db: (() => active().ctx.db()) as Ctx["db"], invalidateQueries: () => {} };
+export const JOBS_API_KEY = local?.key ?? "";
 
 export const now = () => Date.now();
 
@@ -44,7 +76,7 @@ export async function callAction<T = any>(name: string, args: Record<string, unk
   const all = JOB_ACTIONS;
   const def = all[name];
   if (!def) throw new Error(`unknown_action: ${name}`);
-  const parsed = def.request.safeParse({ apiKey: JOBS_API_KEY, ...args });
+  const parsed = def.request.safeParse({ apiKey: active().key, ...args });
   if (!parsed.success) throw new Error(`invalid_input for ${name}: ${parsed.error.message}`);
   return (await def.handler(ctx, parsed.data)) as T;
 }
